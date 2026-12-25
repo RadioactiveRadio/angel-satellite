@@ -806,11 +806,13 @@ impl XState {
         let cookie =
             self.get_property_cookie(window, self.atoms.xwayland_emu_rects, x::ATOM_CARDINAL, 64);
         let resolver = |reply: x::GetPropertyReply| {
-            reply
-                .value::<u32>()
-                .chunks_exact(4)
-                .map(|r| [r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32])
-                .collect()
+            Some(
+                reply
+                    .value::<u32>()
+                    .chunks_exact(4)
+                    .map(|r| [r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32])
+                    .collect::<Vec<_>>(),
+            )
         };
         PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
     }
@@ -824,9 +826,7 @@ impl XState {
             [w, h] => Some((*w as u16, *h as u16)),
             _ => None,
         };
-        PropertyCookieWrapper::new(&self.connection, cookie)
-            .resolve(resolver)
-            .map(Option::flatten)
+        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
     }
 
     fn get_wm_size_hints(&self, window: x::Window) -> XResult<Option<WmNormalHints>> {
