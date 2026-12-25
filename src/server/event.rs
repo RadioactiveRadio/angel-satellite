@@ -104,13 +104,13 @@ impl Event for SurfaceEvents {
 
                     entity.get::<&mut SurfaceScaleFactor>().unwrap().0 = factor;
 
-                    if let Some(OnOutput(output)) = entity.get::<&OnOutput>().as_deref().copied() {
-                        if update_output_scale(
+                    if let Some(OnOutput(output)) = entity.get::<&OnOutput>().as_deref().copied()
+                        && update_output_scale(
                             state.world.query_one(output).unwrap(),
                             OutputScaleFactor::Fractional(factor),
-                        ) {
-                            state.updated_outputs.push(output);
-                        }
+                        )
+                    {
+                        state.updated_outputs.push(output);
                     }
                     if entity.has::<WindowData>() {
                         update_surface_viewport(
@@ -339,24 +339,23 @@ impl SurfaceEvents {
             let window = *window;
             let x = (pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
             let y = (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
-            let width = if pending.width > 0 {
-                (pending.width as f64 * scale_factor.0) as u16
-            } else {
-                window_data.attrs.dims.width
+            let width = match pending.width {
+                0 => window_data.attrs.dims.width,
+                w => 1.max((w as f64 * scale_factor.0) as u16),
             };
             let height = if pending.height > 0 {
                 let mut logical_height = pending.height;
-                if let SurfaceRole::Toplevel(Some(toplevel)) = role {
-                    if let Some(d) = &toplevel.decoration.satellite {
-                        let surface_width = (width as f64 / scale_factor.0).ceil() as i32;
-                        if d.will_draw_decorations(surface_width) {
-                            logical_height = (logical_height
-                                - DecorationsDataSatellite::TITLEBAR_HEIGHT)
-                                .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
-                        }
+                if let SurfaceRole::Toplevel(Some(toplevel)) = role
+                    && let Some(d) = &toplevel.decoration.satellite
+                {
+                    let surface_width = (width as f64 / scale_factor.0).ceil() as i32;
+                    if d.will_draw_decorations(surface_width) {
+                        logical_height = (logical_height
+                            - DecorationsDataSatellite::TITLEBAR_HEIGHT)
+                            .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
                     }
                 }
-                (logical_height as f64 * scale_factor.0) as u16
+                1.max((logical_height as f64 * scale_factor.0) as u16)
             } else {
                 window_data.attrs.dims.height
             };
@@ -574,10 +573,10 @@ pub(super) fn update_surface_viewport(
     }
     debug!("{} viewport: {width}x{height}", surface.id());
 
-    if let Some(hints) = size_hints {
-        if let Some(data) = toplevel_data {
-            update_size_hints(data, hints, scale_factor.0);
-        };
+    if let Some(hints) = size_hints
+        && let Some(data) = toplevel_data
+    {
+        update_size_hints(data, hints, scale_factor.0);
     }
 }
 
@@ -671,7 +670,7 @@ impl Event for client::wl_pointer::Event {
                     .copied()
                     .is_some_and(|key| state.world.contains(key))
                 {
-                    trace!("resending enter ({serial}) before {}", event_str);
+                    trace!("resending enter ({serial}) before {event_str}");
                     let enter_event = client::wl_pointer::Event::Enter {
                         serial: *serial,
                         surface: surface.clone(),
@@ -844,12 +843,10 @@ impl Event for client::wl_pointer::Event {
                 if !handle_pending_enter(target, state, "click") {
                     return;
                 }
-                let mut cmd = CommandBuffer::new();
-
-                let Ok(mut query) =
+                let Ok((server, seat, current_surface)) =
                     state
                         .world
-                        .query_one::<(&WlPointer, &client::wl_seat::WlSeat, &CurrentSurface)>(
+                        .query_one_mut::<(&WlPointer, &client::wl_seat::WlSeat, &CurrentSurface)>(
                             target,
                         )
                 else {
@@ -857,7 +854,7 @@ impl Event for client::wl_pointer::Event {
                     return;
                 };
 
-                let (server, seat, current_surface) = query.get().unwrap();
+                let mut cmd = CommandBuffer::new();
 
                 // from linux/input-event-codes.h
                 mod button_codes {
@@ -874,7 +871,6 @@ impl Event for client::wl_pointer::Event {
                         CurrentSurface::Decoration(parent) => {
                             let seat = seat.clone();
                             let parent = *parent;
-                            drop(query);
                             decoration::handle_pointer_click(state, parent, &seat, serial);
                             return;
                         }
@@ -882,7 +878,6 @@ impl Event for client::wl_pointer::Event {
                 }
 
                 server.button(serial, time, button, convert_wenum(button_state));
-                drop(query);
                 cmd.run_on(&mut state.world);
             }
             _ => {
@@ -1410,10 +1405,11 @@ impl OutputEvent {
                 height,
                 refresh,
             } => {
-                let Ok((output, dimensions)) = state
-                    .world
-                    .query_one_mut::<(&WlOutput, &mut OutputDimensions)>(target)
-                else {
+                let Ok((output, dimensions, xdg)) = state.world.query_one_mut::<(
+                    &WlOutput,
+                    &mut OutputDimensions,
+                    Option<&XdgOutputServer>,
+                )>(target) else {
                     return;
                 };
 
@@ -1426,6 +1422,13 @@ impl OutputEvent {
                     debug!("{} dimensions: {width}x{height}", output.id());
                 }
                 output.mode(convert_wenum(flags), width, height, refresh);
+                if let Some(xdg) = xdg {
+                    if dimensions.rotated_90 {
+                        xdg.logical_size(dimensions.height, dimensions.width);
+                    } else {
+                        xdg.logical_size(dimensions.width, dimensions.height);
+                    }
+                }
             }
             Event::Scale { factor } => {
                 debug!(
@@ -1450,11 +1453,22 @@ impl OutputEvent {
                     .name(name.clone());
                 state.world.insert(target, (OutputName(name),)).unwrap();
             }
+            Event::Done => {
+                let Ok((output, xdg)) = state
+                    .world
+                    .query_one_mut::<(&WlOutput, Option<&XdgOutputServer>)>(target)
+                else {
+                    return;
+                };
+                if let Some(xdg) = xdg {
+                    xdg.done();
+                }
+                output.done();
+            }
             _ => simple_event_shunt! {
                 state.world.get::<&WlOutput>(target).unwrap(),
                 event: client::wl_output::Event => [
                     Description { description },
-                    Done
                 ]
             },
         }

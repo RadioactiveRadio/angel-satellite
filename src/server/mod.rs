@@ -9,7 +9,8 @@ mod tests;
 
 use self::event::*;
 use crate::xstate::{
-    Decorations, MoveResizeDirection, WindowDims, WindowRole, WmHints, WmName, WmNormalHints,
+    Decorations, MoveResizeDirection, WinSize, WindowDims, WindowRole, WmHints, WmName,
+    WmNormalHints,
 };
 use crate::{X11Selection, XConnection, timespec_from_millis};
 use clientside::MyWorld;
@@ -800,7 +801,10 @@ impl<C: XConnection> ServerState<C> {
                     self.connection.send_take_focus(window);
                 } else {
                     self.connection.focus_window(window, output_name);
-                    if !is_popup {
+                    if !is_popup
+                        && let Some(entity) = self.windows.get(&window)
+                        && self.world.get::<&SurfaceRole>(*entity).is_ok()
+                    {
                         self.last_focused_toplevel = Some(window);
                     }
                 }
@@ -870,7 +874,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
         let globals = std::mem::take(&mut self.world.removed_globals);
         for global in globals {
-            let (global_struct, global_id) = self.globals_map.remove(&global).unwrap();
+            let Some((global_struct, global_id)) = self.globals_map.remove(&global) else {
+                debug!("ignoring removal of unknown global {global:?}");
+                continue;
+            };
             self.dh.disable_global::<InnerServerState<S>>(global_id);
             if global_struct.interface == <WlOutput>::interface().name {
                 self.remove_output(global);
@@ -997,12 +1004,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return;
         };
 
-        if let Some(mut role) = data.get::<&mut SurfaceRole>() {
-            if let SurfaceRole::Toplevel(Some(data)) = &mut *role {
-                data.toplevel.set_title(title.name().to_string());
-                if let Some(d) = &mut data.decoration.satellite {
-                    d.set_title(&self.world, title.name());
-                }
+        if let Some(mut role) = data.get::<&mut SurfaceRole>()
+            && let SurfaceRole::Toplevel(Some(data)) = &mut *role
+        {
+            data.toplevel.set_title(title.name().to_string());
+            if let Some(d) = &mut data.decoration.satellite {
+                d.set_title(&self.world, title.name());
             }
         }
     }
@@ -1021,10 +1028,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         let mut win = data.get::<&mut WindowData>().unwrap();
 
         let class = win.attrs.class.insert(class);
-        if let Some(role) = data.get::<&SurfaceRole>() {
-            if let SurfaceRole::Toplevel(Some(data)) = &*role {
-                data.toplevel.set_app_id(class.to_string());
-            }
+        if let Some(role) = data.get::<&SurfaceRole>()
+            && let SurfaceRole::Toplevel(Some(data)) = &*role
+        {
+            data.toplevel.set_app_id(class.to_string());
         }
     }
 
@@ -1151,12 +1158,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
         if win.attrs.decorations != Some(decorations) {
             debug!("setting {window:?} decorations {decorations:?}");
-            if let Some(role) = data.get::<&SurfaceRole>() {
-                if let SurfaceRole::Toplevel(Some(data)) = &*role {
-                    if let Some(decoration) = &data.decoration.wl {
-                        decoration.set_mode(decorations.into());
-                    }
-                }
+            if let Some(role) = data.get::<&SurfaceRole>()
+                && let SurfaceRole::Toplevel(Some(data)) = &*role
+                && let Some(decoration) = &data.decoration.wl
+            {
+                decoration.set_mode(decorations.into());
             }
             win.attrs.decorations = Some(decorations);
         }
@@ -1577,6 +1583,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             let window_data = data.get::<&WindowData>().unwrap();
             if window_data.attrs.role.is_popup() {
                 popup_for = self.last_hovered.or(self.last_focused_toplevel);
+                if popup_for.is_none() {
+                    warn!(
+                        "window for {:?} marked popup but no parent; making toplevel",
+                        surface.id()
+                    );
+                }
             }
             splash = window_data.attrs.role == WindowRole::Splash;
 
@@ -1632,23 +1644,8 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         );
 
         let toplevel = xdg.get_toplevel(&self.qh, entity);
-        if let Some(hints) = &window.attrs.size_hints {
-            if let Some(min) = &hints.min_size {
-                toplevel.set_min_size(min.width, min.height);
-            }
-            if let Some(max) = &hints.max_size {
-                toplevel.set_max_size(max.width, max.height);
-            }
-        }
-        // Application splash windows are usually startup displays, so reporting their dimensions
-        // as fixed has no downside. The upside is tiling Wayland compositors use fixed size as a
-        // heurisitc to display those windows on a seperate floating level.
-        // https://yalter.github.io/niri/Floating-Windows.html
-        if splash {
-            let dims = window.attrs.dims;
-            toplevel.set_min_size(dims.width.into(), dims.height.into());
-            toplevel.set_max_size(dims.width.into(), dims.height.into());
-        }
+        let size_hints = window.attrs.size_hints;
+        let dims = window.attrs.dims;
 
         let group = window.attrs.group.and_then(|win| {
             let id = self.windows.get(&win).copied()?;
@@ -1743,7 +1740,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             b.run_on(&mut self.world);
         }
 
-        ToplevelData {
+        let data = ToplevelData {
             xdg: XdgSurfaceData {
                 surface: xdg,
                 configured: false,
@@ -1755,7 +1752,30 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 wl: wl_decoration,
                 satellite: sat_decoration,
             },
+        };
+
+        // Application splash windows are usually startup displays, so reporting their dimensions
+        // as fixed has no downside. The upside is tiling Wayland compositors use fixed size as a
+        // heurisitc to display those windows on a seperate floating level.
+        // https://yalter.github.io/niri/Floating-Windows.html
+        let size_hints = if splash {
+            let size = WinSize {
+                width: dims.width.into(),
+                height: dims.height.into(),
+            };
+            Some(WmNormalHints {
+                min_size: Some(size),
+                max_size: Some(size),
+            })
+        } else {
+            size_hints
+        };
+        if let Some(hints) = &size_hints {
+            let scale = self.world.get::<&SurfaceScaleFactor>(entity).unwrap().0;
+            event::update_size_hints(&data, hints, scale);
         }
+
+        data
     }
 
     fn create_popup(&mut self, entity: Entity, xdg: XdgSurface, parent: x::Window) -> PopupData {
